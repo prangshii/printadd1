@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>กรองและรวมหน้า PDF ตามหมายเลข (เวอร์ชันกันซ้ำ)</title>
+
+  <script src="https://cdn.jsdelivr.net/npm/pdf-lib/dist/pdf-lib.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@2.16.105/build/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", "Helvetica Neue", Arial; padding: 20px; }
+    .controls { display:flex; gap:12px; align-items: flex-start; flex-wrap: wrap; }
+    textarea { width: 400px; max-width: 100%; }
+    #previewGrid { display:flex; flex-wrap:wrap; gap:12px; margin-top:12px; }
+    .thumb { border:1px solid #ddd; padding:6px; border-radius:8px; cursor:pointer; width:120px; text-align:center; }
+    .thumb canvas { width:100%; height:auto; display:block; border-radius:4px; }
+    .thumb small { display:block; margin-top:6px; font-size:12px; color:#444; }
+    #largePreview { margin-top:12px; }
+    button { padding:8px 12px; border-radius:8px; cursor:pointer; }
+    .status { margin-top:10px; color:#0a0a0a; }
+    .muted { color:#666; font-size:13px; }
+    .file-list { margin-top:8px; }
+  </style>
+</head>
+<body>
+  <h2>🔎 กรองและรวมหน้า PDF ตามหมายเลข (เวอร์ชันกันซ้ำ)</h2>
+
+  <div class="controls">
+    <div>
+      <label>📂 เลือกไฟล์ PDF (หลายไฟล์ได้):</label><br>
+      <input type="file" id="pdfFiles" accept="application/pdf" multiple><br>
+      <div class="file-list" id="fileList"></div>
+    </div>
+
+    <div>
+      <label>✏️ พิมพ์หมายเลขที่ต้องการ (คั่นด้วยบรรทัดใหม่หรือคอมม่า):</label><br>
+      <textarea id="keywords" rows="6" placeholder="เช่น JTP123&#10;JTP126"></textarea>
+      <div class="muted">ระบบจะกรองแบบ real-time ขณะพิมพ์ (กันซ้ำอัตโนมัติ)</div>
+    </div>
+
+    <div style="min-width:180px;">
+      <label>การตั้งค่า output:</label><br>
+      <input type="checkbox" id="makeZip"> รวมผลลัพธ์เป็น ZIP<br><br>
+
+      <button id="processBtn">▶️ ประมวลผลและรวม PDF</button>
+      <button id="resetBtn">🔄 รีเซ็ต</button>
+    </div>
+  </div>
+
+  <p class="status" id="status">สถานะ: รอการอัปโหลดไฟล์และกรอกหมายเลข</p>
+
+  <h3>ตัวอย่างหน้าที่พบ (คลิกเพื่อดูขนาดใหญ่)</h3>
+  <div id="previewGrid"></div>
+
+  <div id="largePreview"></div>
+
+  <div style="margin-top:14px;">
+    <a id="downloadPdf" style="display:none" download="filtered.pdf">⬇️ ดาวน์โหลด merged PDF</a>
+    &nbsp;
+    <a id="downloadZip" style="display:none" download="filtered.zip">⬇️ ดาวน์โหลด ZIP</a>
+  </div>
+
+<script>
+(async () => {
+  const pdfjs = window['pdfjsLib'];
+  pdfjs.GlobalWorkerOptions.workerSrc = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@2.16.105/build/pdf.worker.min.js';
+
+  const fileInput = document.getElementById('pdfFiles');
+  const keywordsInput = document.getElementById('keywords');
+  const statusEl = document.getElementById('status');
+  const previewGrid = document.getElementById('previewGrid');
+  const largePreview = document.getElementById('largePreview');
+  const downloadPdf = document.getElementById('downloadPdf');
+  const downloadZip = document.getElementById('downloadZip');
+  const fileListEl = document.getElementById('fileList');
+  const processBtn = document.getElementById('processBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const makeZipCheckbox = document.getElementById('makeZip');
+
+  let uploadedFiles = [];
+  let matchedEntries = [];
+
+  function updateFileListUI() {
+    fileListEl.innerHTML = uploadedFiles.map((f,i) =>
+      `<div>${i+1}. ${f.file.name} — ${f.numPages || '?'} หน้า</div>`
+    ).join('');
+  }
+
+  function debounce(fn, wait=300) {
+    let t;
+    return (...args) => { clearTimeout(t); t = setTimeout(()=>fn(...args), wait); };
+  }
+
+  async function loadAndParseFiles(files) {
+    uploadedFiles = [];
+    for (let f of files) {
+      const buffer = await f.arrayBuffer();
+      const loadingTask = pdfjs.getDocument({ data: buffer });
+      const pdf = await loadingTask.promise;
+      const numPages = pdf.numPages;
+      const pageTexts = [];
+      for (let p = 1; p <= numPages; p++) {
+        try {
+          const page = await pdf.getPage(p);
+          const content = await page.getTextContent();
+          pageTexts[p-1] = content.items.map(i => i.str).join(' ');
+        } catch { pageTexts[p-1] = ''; }
+      }
+      uploadedFiles.push({ file: f, buffer, pdf, numPages, pageTexts });
+    }
+    updateFileListUI();
+  }
+
+  async function renderThumbnail(pdfDoc, pageIndex, maxWidth=300) {
+    const page = await pdfDoc.getPage(pageIndex + 1);
+    const viewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(1, maxWidth / viewport.width);
+    const vp = page.getViewport({ scale });
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    canvas.width = Math.round(vp.width);
+    canvas.height = Math.round(vp.height);
+    await page.render({ canvasContext: ctx, viewport: vp }).promise;
+    return canvas;
+  }
+
+  async function filterAndPreview() {
+    previewGrid.innerHTML = '';
+    largePreview.innerHTML = '';
+    matchedEntries = [];
+
+    const rawKeywords = keywordsInput.value.trim();
+    if (!rawKeywords || uploadedFiles.length === 0) {
+      statusEl.textContent = 'สถานะ: ยังไม่มีคำค้นหรือยังไม่ได้อัปโหลดไฟล์';
+      return;
+    }
+
+    const keywords = [...new Set(rawKeywords.split(/[\n,]+/).map(k => k.trim()).filter(Boolean))];
+    statusEl.textContent = `กำลังค้นหา ${keywords.length} คำ...`;
+
+    // object กันซ้ำ: key = keyword, value = first match
+    const foundMap = {};
+
+    for (let keyword of keywords) {
+      for (let fi = 0; fi < uploadedFiles.length; fi++) {
+        const uf = uploadedFiles[fi];
+        for (let pi = 0; pi < uf.numPages; pi++) {
+          const text = uf.pageTexts[pi] || '';
+          if (text.toLowerCase().includes(keyword.toLowerCase())) {
+            if (!foundMap[keyword]) {
+              const canvas = await renderThumbnail(uf.pdf, pi, 200);
+              foundMap[keyword] = { fileIndex: fi, pageIndex: pi, keyword, thumbDataUrl: canvas.toDataURL('image/png') };
+            }
+            // เมื่อเจอ keyword แล้วหยุดหาไฟล์/หน้าอื่นของคำนั้น
+            fi = uploadedFiles.length; 
+            break;
+          }
+        }
+      }
+    }
+
+    matchedEntries = Object.values(foundMap);
+
+    if (matchedEntries.length === 0) {
+      statusEl.textContent = '❌ ไม่พบหน้าที่ตรงกับคำค้น';
+      return;
+    }
+
+    matchedEntries.forEach((m) => {
+      const wrap = document.createElement('div');
+      wrap.className = 'thumb';
+      const label = document.createElement('small');
+      label.innerText = `${m.keyword}\nไฟล์ ${m.fileIndex+1} หน้า ${m.pageIndex+1}`;
+      const img = new Image();
+      img.src = m.thumbDataUrl;
+      img.onload = () => {
+        const c = document.createElement('canvas');
+        c.width = img.width;
+        c.height = img.height;
+        c.getContext('2d').drawImage(img, 0, 0);
+        wrap.appendChild(c);
+      };
+      wrap.appendChild(label);
+      wrap.addEventListener('click', () => showLargePreview(m));
+      previewGrid.appendChild(wrap);
+    });
+
+    statusEl.textContent = `✅ พบ ${matchedEntries.length} หน้า (กันซ้ำแล้ว)`;
+  }
+
+  async function showLargePreview(m) {
+    largePreview.innerHTML = '';
+    const info = document.createElement('div');
+    info.innerHTML = `<b>${m.keyword}</b> — ไฟล์ ${m.fileIndex+1}, หน้า ${m.pageIndex+1}<br><i>${uploadedFiles[m.fileIndex].file.name}</i>`;
+    largePreview.appendChild(info);
+    try {
+      const canvas = await renderThumbnail(uploadedFiles[m.fileIndex].pdf, m.pageIndex, 900);
+      largePreview.appendChild(canvas);
+    } catch {
+      largePreview.innerHTML += '<p>ไม่สามารถแสดงตัวอย่างขนาดใหญ่ได้</p>';
+    }
+  }
+
+  async function createMergedPdfBytes() {
+    const { PDFDocument } = PDFLib;
+    const newPdf = await PDFDocument.create();
+    const grouped = {};
+    matchedEntries.forEach(m => {
+      if (!grouped[m.fileIndex]) grouped[m.fileIndex] = [];
+      grouped[m.fileIndex].push(m.pageIndex);
+    });
+    for (const fi of Object.keys(grouped)) {
+      const src = uploadedFiles[fi];
+      const srcDoc = await PDFDocument.load(src.buffer);
+      const pages = Array.from(new Set(grouped[fi])).sort((a,b)=>a-b);
+      const copied = await newPdf.copyPages(srcDoc, pages);
+      copied.forEach(p => newPdf.addPage(p));
+    }
+    return await newPdf.save();
+  }
+
+  async function createZipWithPdf(pdfBytes) {
+    const zip = new JSZip();
+    zip.file('filtered.pdf', pdfBytes);
+    return await zip.generateAsync({ type: 'blob' });
+  }
+
+  const debounceFilter = debounce(filterAndPreview, 350);
+  keywordsInput.addEventListener('input', debounceFilter);
+  fileInput.addEventListener('change', async (e) => {
+    const files = Array.from(e.target.files);
+    if (!files.length) return;
+    statusEl.textContent = 'กำลังอ่านไฟล์...';
+    await loadAndParseFiles(files);
+    statusEl.textContent = `อัปโหลดแล้ว ${uploadedFiles.length} ไฟล์`;
+    debounceFilter();
+  });
+
+  processBtn.addEventListener('click', async () => {
+    if (!matchedEntries.length) { alert('ยังไม่มีหน้าที่ตรงกับคำค้น'); return; }
+    statusEl.textContent = 'กำลังรวม PDF...';
+    const pdfBytes = await createMergedPdfBytes();
+    const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    downloadPdf.href = url;
+    downloadPdf.style.display = 'inline-block';
+
+    if (makeZipCheckbox.checked) {
+      const zipBlob = await createZipWithPdf(pdfBytes);
+      const zipUrl = URL.createObjectURL(zipBlob);
+      downloadZip.href = zipUrl;
+      downloadZip.style.display = 'inline-block';
+    } else {
+      downloadZip.style.display = 'none';
+    }
+
+    statusEl.textContent = `✅ สร้างไฟล์เสร็จแล้ว (${matchedEntries.length} หน้าไม่ซ้ำ)`;
+  });
+
+  resetBtn.addEventListener('click', () => location.reload());
+})();
+</script>
+</body>
+</html>
